@@ -258,6 +258,12 @@ func getClient(ctx *cli.Context, host, originalHost string) (*minio.Client, http
 				stsToken = strings.TrimSpace(string(data))
 			}
 			return &credentials.WebIdentityToken{Token: stsToken}, nil
+		}, func(i *credentials.STSWebIdentity) {
+			// Use warp's transport, so the STS call honors --insecure, custom
+			// CAs and the source-IP binding, and is pinned like the client's
+			// own requests when --resolve-host is used. Without this it would
+			// go through minio-go's default client.
+			i.Client = &http.Client{Transport: transport}
 		})
 		if err != nil {
 			return nil, nil, err
