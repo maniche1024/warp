@@ -80,7 +80,11 @@ func TestPutPostClient(t *testing.T) {
 	}
 
 	u.ClientTransport = func(*minio.Client) http.RoundTripper { return own }
-	if got := u.postClient(cl); got.Transport != own {
+	pinned := u.postClient(cl)
+	if pinned.Transport != own {
 		t.Error("with a pinned transport, want an http.Client using it")
+	}
+	if again := u.postClient(cl); again != pinned {
+		t.Error("want the same http.Client back, not one per upload")
 	}
 }
