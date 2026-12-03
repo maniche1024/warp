@@ -258,6 +258,19 @@ func testCLIContext(t *testing.T) *cli.Context {
 	return cli.NewContext(cli.NewApp(), flag.NewFlagSet(t.Name(), flag.ContinueOnError), nil)
 }
 
+// withoutProxy disables the environment proxy that newClientTransport
+// installs, so a HTTP(S)_PROXY on the test machine cannot take the request
+// away from the local test server.
+func withoutProxy(t *testing.T, rt http.RoundTripper) http.RoundTripper {
+	t.Helper()
+	tr, ok := rt.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport is %T, want *http.Transport", rt)
+	}
+	tr.Proxy = nil
+	return tr
+}
+
 // TestClientTransportDefaultKeepsLocalAddr is a regression test: without
 // --resolve-host, the plain HTTP transport must still bind to localIP.
 // 192.0.2.1 (TEST-NET-1) is not assigned to the test machine, so a transport
@@ -268,7 +281,7 @@ func TestClientTransportDefaultKeepsLocalAddr(t *testing.T) {
 	defer srv.Close()
 	addr := srv.Listener.Addr().String()
 
-	tr := clientTransportDefault(testCLIContext(t), "192.0.2.1", addr, "")
+	tr := withoutProxy(t, clientTransportDefault(testCLIContext(t), "192.0.2.1", addr, ""))
 	resp, err := (&http.Client{Transport: tr}).Get("http://" + addr + "/")
 	if err == nil {
 		resp.Body.Close()
@@ -279,7 +292,7 @@ func TestClientTransportDefaultKeepsLocalAddr(t *testing.T) {
 	// is bound to localIP too.
 	_, port, _ := net.SplitHostPort(addr)
 	origHost := net.JoinHostPort("s3.example.invalid", port)
-	tr = clientTransportDefault(testCLIContext(t), "127.0.0.1", addr, origHost)
+	tr = withoutProxy(t, clientTransportDefault(testCLIContext(t), "127.0.0.1", addr, origHost))
 	resp, err = (&http.Client{Transport: tr}).Get("http://" + origHost + "/")
 	if err != nil {
 		t.Fatalf("pinned GET: %v", err)
