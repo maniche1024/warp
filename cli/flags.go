@@ -407,10 +407,11 @@ func getCommon(ctx *cli.Context, src func() generator.Source) bench.Common {
 	}
 	// Create put options now, so ensure that trailing headers are set.
 	putOpts := putOpts(ctx)
+	clients := newClientPool(ctx)
 	return bench.Common{
-		Client:          newClient(ctx),
-		ClientEndpoint:  pinnedClientEndpoint,
-		ClientTransport: pinnedClientTransport,
+		Client:          clients.Next,
+		ClientEndpoint:  clients.Endpoint,
+		ClientTransport: clients.Transport,
 		Concurrency:     ctx.Int("concurrent"),
 		Source:          src,
 		Bucket:          ctx.String("bucket"),

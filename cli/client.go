@@ -59,7 +59,34 @@ type hostPair struct {
 	originalHost string // original hostname (for S3 signing + SNI)
 }
 
-func newClient(ctx *cli.Context) func() (cl *minio.Client, done func()) {
+// clientPool hands out the clients of one benchmark run and answers what a
+// --resolve-host client cannot report itself: the IP it dials and the pinned
+// transport it uses. The lookup is scoped to the pool, so a `warp client`
+// worker that runs many benchmarks does not keep every past run's clients and
+// transports alive.
+type clientPool struct {
+	// Next returns a client to use and the function to call when done with it.
+	Next func() (cl *minio.Client, done func())
+
+	// pinned holds the --resolve-host clients of this pool. It is filled while
+	// the pool is built and only read afterwards, so it needs no locking.
+	pinned map[*minio.Client]pinnedClient
+}
+
+// Endpoint returns the endpoint URL with the resolved IP for a --resolve-host
+// client, or "" for any other client.
+func (p *clientPool) Endpoint(cl *minio.Client) string {
+	return p.pinned[cl].endpoint
+}
+
+// Transport returns the pinned transport of a --resolve-host client, or nil
+// for any other client.
+func (p *clientPool) Transport(cl *minio.Client) http.RoundTripper {
+	return p.pinned[cl].transport
+}
+
+func newClientPool(ctx *cli.Context) *clientPool {
+	pool := &clientPool{pinned: map[*minio.Client]pinnedClient{}}
 	pairs := parseHostPairs(ctx.String("host"), ctx.Bool("resolve-host"))
 	if ctx.Bool("resolve-host") {
 		warnResolveHostProxy(pairs, ctx.Bool("tls") || ctx.Bool("ktls"))
@@ -69,16 +96,27 @@ func newClient(ctx *cli.Context) func() (cl *minio.Client, done func()) {
 		}
 	}
 
+	// newPooled creates a client and, with --resolve-host, records what it is
+	// pinned to, so its operations can be attributed to the resolved IP and
+	// presigned POSTs can reuse its transport.
+	newPooled := func(p hostPair) *minio.Client {
+		cl, transport, err := getClient(ctx, p.resolved, p.originalHost)
+		fatalIf(probe.NewError(err), "Unable to create MinIO client")
+		if p.originalHost != "" {
+			pool.record(cl, p.resolved, transport)
+		}
+		return cl
+	}
+
 	switch len(pairs) {
 	case 0:
 		fatalIf(probe.NewError(errors.New("no host defined")), "Unable to create MinIO client")
 	case 1:
-		cl, err := getClient(ctx, pairs[0].resolved, pairs[0].originalHost)
-		fatalIf(probe.NewError(err), "Unable to create MinIO client")
-
-		return func() (*minio.Client, func()) {
+		cl := newPooled(pairs[0])
+		pool.Next = func() (*minio.Client, func()) {
 			return cl, func() {}
 		}
+		return pool
 	}
 	hostSelect := hostSelectType(ctx.String("host-select"))
 	switch hostSelect {
@@ -88,26 +126,23 @@ func newClient(ctx *cli.Context) func() (cl *minio.Client, done func()) {
 		var mu sync.Mutex
 		clients := make([]*minio.Client, len(pairs))
 		for i := range pairs {
-			cl, err := getClient(ctx, pairs[i].resolved, pairs[i].originalHost)
-			fatalIf(probe.NewError(err), "Unable to create MinIO client")
-			clients[i] = cl
+			clients[i] = newPooled(pairs[i])
 		}
-		return func() (*minio.Client, func()) {
+		pool.Next = func() (*minio.Client, func()) {
 			mu.Lock()
 			now := current % len(clients)
 			current++
 			mu.Unlock()
 			return clients[now], func() {}
 		}
+		return pool
 	case hostSelectTypeWeighed:
 		// Keep track of handed out clients.
 		// Select random between the clients that have the fewest handed out.
 		var mu sync.Mutex
 		clients := make([]*minio.Client, len(pairs))
 		for i := range pairs {
-			cl, err := getClient(ctx, pairs[i].resolved, pairs[i].originalHost)
-			fatalIf(probe.NewError(err), "Unable to create MinIO client")
-			clients[i] = cl
+			clients[i] = newPooled(pairs[i])
 		}
 		running := make([]int, len(pairs))
 		lastFinished := make([]time.Time, len(pairs))
@@ -138,7 +173,7 @@ func newClient(ctx *cli.Context) func() (cl *minio.Client, done func()) {
 			}
 			return earliestIdx
 		}
-		return func() (*minio.Client, func()) {
+		pool.Next = func() (*minio.Client, func()) {
 			mu.Lock()
 			idx := find()
 			running[idx]++
@@ -154,6 +189,7 @@ func newClient(ctx *cli.Context) func() (cl *minio.Client, done func()) {
 				mu.Unlock()
 			}
 		}
+		return pool
 	}
 	console.Fatalln("unknown host-select:", hostSelect)
 	return nil
@@ -178,7 +214,9 @@ func detectLocalIP(host string) string {
 // getClient creates a client with the specified host and the options set in the context.
 // host is the resolved IP:port to dial; originalHost is the logical hostname for S3 signing
 // and SNI (empty when --resolve-host is not used).
-func getClient(ctx *cli.Context, host, originalHost string) (*minio.Client, error) {
+// It also returns the transport the client was given, for requests made on its
+// behalf outside minio-go.
+func getClient(ctx *cli.Context, host, originalHost string) (*minio.Client, http.RoundTripper, error) {
 	var creds *credentials.Credentials
 	localIP := clientListenIP
 	if localIP == "" {
@@ -222,7 +260,7 @@ func getClient(ctx *cli.Context, host, originalHost string) (*minio.Client, erro
 			return &credentials.WebIdentityToken{Token: stsToken}, nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 	default:
@@ -245,18 +283,15 @@ func getClient(ctx *cli.Context, host, originalHost string) (*minio.Client, erro
 		EnableRDMA:      ctx.String("rdma") != "",
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cl.SetAppInfo(appName, pkg.Version)
 
 	if ctx.Bool("debug") {
 		cl.TraceOn(os.Stderr)
 	}
-	if originalHost != "" {
-		recordPinnedClient(cl, host, transport)
-	}
 
-	return cl, nil
+	return cl, transport, nil
 }
 
 // pinnedClient is what a --resolve-host client cannot report itself: its
@@ -266,38 +301,18 @@ type pinnedClient struct {
 	transport http.RoundTripper // the client's pinned transport
 }
 
-// pinnedClients maps *minio.Client to pinnedClient for --resolve-host clients.
-var pinnedClients sync.Map
-
-// recordPinnedClient remembers the resolved address and transport of cl, so
-// operations can be attributed to the IP (per-host analysis, atomic's
-// cross-host reads) and presigned POSTs can use the pinned transport.
-func recordPinnedClient(cl *minio.Client, resolved string, transport http.RoundTripper) {
+// record remembers the resolved address and transport of cl, so operations can
+// be attributed to the IP (per-host analysis, atomic's cross-host reads) and
+// presigned POSTs can use the pinned transport. Only called while the pool is
+// being built, before any client is handed out.
+func (p *clientPool) record(cl *minio.Client, resolved string, transport http.RoundTripper) {
 	u := *cl.EndpointURL()
 	host := resolved
 	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
 		host = "[" + host + "]" // bare IPv6 without a port
 	}
 	u.Host = host
-	pinnedClients.Store(cl, pinnedClient{endpoint: u.String(), transport: transport})
-}
-
-// pinnedClientEndpoint returns the endpoint URL with the resolved IP for a
-// --resolve-host client, or "" for any other client.
-func pinnedClientEndpoint(cl *minio.Client) string {
-	if v, ok := pinnedClients.Load(cl); ok {
-		return v.(pinnedClient).endpoint
-	}
-	return ""
-}
-
-// pinnedClientTransport returns the pinned transport of a --resolve-host
-// client, or nil for any other client.
-func pinnedClientTransport(cl *minio.Client) http.RoundTripper {
-	if v, ok := pinnedClients.Load(cl); ok {
-		return v.(pinnedClient).transport
-	}
-	return nil
+	p.pinned[cl] = pinnedClient{endpoint: u.String(), transport: transport}
 }
 
 func clientTransport(ctx *cli.Context) http.RoundTripper {

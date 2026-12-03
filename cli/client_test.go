@@ -367,7 +367,7 @@ func TestResolveHostProxy(t *testing.T) {
 	}
 }
 
-func TestRecordPinnedClient(t *testing.T) {
+func TestClientPoolRecord(t *testing.T) {
 	newMinio := func(endpoint string, secure bool) *minio.Client {
 		t.Helper()
 		cl, err := minio.New(endpoint, &minio.Options{Secure: secure})
@@ -377,6 +377,7 @@ func TestRecordPinnedClient(t *testing.T) {
 		return cl
 	}
 	tr := &http.Transport{}
+	pool := &clientPool{pinned: map[*minio.Client]pinnedClient{}}
 	tests := []struct {
 		name     string
 		endpoint string
@@ -392,12 +393,12 @@ func TestRecordPinnedClient(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cl := newMinio(tt.endpoint, tt.secure)
-			recordPinnedClient(cl, tt.resolved, tr)
-			if got := pinnedClientEndpoint(cl); got != tt.want {
-				t.Errorf("pinnedClientEndpoint = %q, want %q", got, tt.want)
+			pool.record(cl, tt.resolved, tr)
+			if got := pool.Endpoint(cl); got != tt.want {
+				t.Errorf("pool.Endpoint = %q, want %q", got, tt.want)
 			}
-			if got := pinnedClientTransport(cl); got != tr {
-				t.Errorf("pinnedClientTransport = %v, want the recorded transport", got)
+			if got := pool.Transport(cl); got != tr {
+				t.Errorf("pool.Transport = %v, want the recorded transport", got)
 			}
 			// The minio endpoint itself keeps the hostname.
 			if got := cl.EndpointURL().Host; got != tt.endpoint {
@@ -407,7 +408,7 @@ func TestRecordPinnedClient(t *testing.T) {
 	}
 
 	other := newMinio("s3.example.com:9000", false)
-	if ep, tr := pinnedClientEndpoint(other), pinnedClientTransport(other); ep != "" || tr != nil {
+	if ep, tr := pool.Endpoint(other), pool.Transport(other); ep != "" || tr != nil {
 		t.Errorf("unrecorded client: endpoint %q, transport %v; want empty", ep, tr)
 	}
 }
@@ -425,20 +426,20 @@ func newClientContext(t *testing.T, hosts string, resolve bool) *cli.Context {
 	return cli.NewContext(cli.NewApp(), set, nil)
 }
 
-// TestNewClientRecordsPinnedEndpoints checks that every --resolve-host client
-// reports its own resolved IP (used for per-host analysis and atomic's
+// TestNewClientPoolRecordsPinnedEndpoints checks that every --resolve-host
+// client reports its own resolved IP (used for per-host analysis and atomic's
 // cross-host reads) and gets its own pinned transport (used for --post).
 // IP literals resolve to themselves, so no DNS is needed.
-func TestNewClientRecordsPinnedEndpoints(t *testing.T) {
+func TestNewClientPoolRecordsPinnedEndpoints(t *testing.T) {
 	const hosts = "127.0.0.1:9000,127.0.0.2:9000,127.0.0.3:9000"
-	next := newClient(newClientContext(t, hosts, true))
+	pool := newClientPool(newClientContext(t, hosts, true))
 	endpoints := map[string]bool{}
 	transports := map[http.RoundTripper]bool{}
 	for range 3 {
-		cl, done := next()
+		cl, done := pool.Next()
 		done()
-		endpoints[pinnedClientEndpoint(cl)] = true
-		transports[pinnedClientTransport(cl)] = true
+		endpoints[pool.Endpoint(cl)] = true
+		transports[pool.Transport(cl)] = true
 	}
 	want := map[string]bool{"http://127.0.0.1:9000": true, "http://127.0.0.2:9000": true, "http://127.0.0.3:9000": true}
 	if !reflect.DeepEqual(endpoints, want) {
@@ -449,11 +450,14 @@ func TestNewClientRecordsPinnedEndpoints(t *testing.T) {
 	}
 
 	// Without --resolve-host nothing is recorded, so warp keeps using EndpointURL.
-	next = newClient(newClientContext(t, "127.0.0.4:9000,127.0.0.5:9000", false))
+	plain := newClientPool(newClientContext(t, "127.0.0.4:9000,127.0.0.5:9000", false))
+	if len(plain.pinned) != 0 {
+		t.Errorf("without --resolve-host: %d pinned clients, want 0", len(plain.pinned))
+	}
 	for range 2 {
-		cl, done := next()
+		cl, done := plain.Next()
 		done()
-		if ep := pinnedClientEndpoint(cl); ep != "" {
+		if ep := plain.Endpoint(cl); ep != "" {
 			t.Errorf("client without --resolve-host recorded endpoint %q", ep)
 		}
 	}
